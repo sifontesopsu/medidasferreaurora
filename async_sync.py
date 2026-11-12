@@ -21,17 +21,45 @@ def post_json(
     payload: Dict[str, Any],
     timeout: int = 180,
 ) -> Dict[str, Any]:
-    """Send one plain JSON request to the Apps Script API."""
+    """Send JSON to Apps Script, preserving useful upload error diagnostics."""
     endpoint = str(endpoint or "").strip()
     if not endpoint:
         raise RuntimeError("Falta APPS_SCRIPT_URL")
-    response = requests.post(
-        endpoint,
-        json=payload,
-        timeout=max(20, int(timeout)),
-    )
-    response.raise_for_status()
-    data = response.json()
+    try:
+        response = requests.post(
+            endpoint,
+            json=payload,
+            timeout=max(20, int(timeout)),
+        )
+    except requests.Timeout as exc:
+        raise RuntimeError(
+            "Se agotó el tiempo de respuesta de Apps Script. "
+            "La solicitud puede seguir procesándose en Google; no envíes una medición nueva. "
+            "Utiliza el reintento del mismo trabajo."
+        ) from exc
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Error de conexión con Apps Script: {type(exc).__name__}: {exc}") from exc
+
+    if response.status_code == 413:
+        raise RuntimeError(
+            "HTTP 413: Google rechazó el tamaño total de las fotografías. "
+            "Comprueba que estén activadas ambas versiones corregidas."
+        )
+    if response.status_code >= 400:
+        # Keep only a safe, compact diagnostic; Google's HTML error pages are huge.
+        detail = " ".join(response.text[:400].split())
+        raise RuntimeError(f"Apps Script respondió HTTP {response.status_code}: {detail}")
+    try:
+        data = response.json()
+    except ValueError as exc:
+        content_type = response.headers.get("Content-Type", "desconocido")
+        raise RuntimeError(
+            "Apps Script no devolvió JSON válido "
+            f"(HTTP {response.status_code}; contenido: {content_type}). "
+            "Revisa si el despliegue está actualizado y accesible para la aplicación."
+        ) from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("Apps Script devolvió una respuesta inválida")
     if not data.get("ok"):
         raise RuntimeError(str(data.get("error", "Error desconocido en API")))
     return data
@@ -380,6 +408,22 @@ class DurableSyncQueue:
             if attachments:
                 payload["photos"] = [self._compress_attachment(x) for x in attachments]
             result = self._post_json(payload)
+            if str(job.get("action")) == "save_measurement_with_photos_by_sku":
+                if int(result.get("evidencias_verificadas", -1)) != 4:
+                    # Older successful requests may have cached a response before
+                    # this confirmation field existed. Check the real records.
+                    verification = self._post_json({
+                        "action": "get_measurement_upload_status",
+                        "request_id": job_id,
+                        "auth": payload.get("auth", {}),
+                    })
+                    if not verification.get("complete"):
+                        raise PermanentSyncError(
+                            "Las cuatro fotos no están confirmadas: " +
+                            str(verification.get("error", "verificación incompleta")) +
+                            ". No envíes una medición nueva; revisa la sincronización."
+                        )
+                    result["evidencias_verificadas"] = 4
             self._mark_done(job_id, attempts, result)
             self._cleanup_job_files(attachments)
         except Exception as exc:  # worker must never die because of one job
@@ -388,11 +432,11 @@ class DurableSyncQueue:
     def _compress_attachment(
         self,
         attachment: Dict[str, Any],
-        max_size: int = 960,
-        quality: int = 55,
-        target_size_kb: int = 450,
+        max_size: int = 1280,
+        quality: int = 70,
+        target_size_kb: int = 220,
         min_quality: int = 42,
-        min_size: int = 720,
+        min_size: int = 800,
     ) -> Dict[str, Any]:
         source = Path(str(attachment["path"]))
         raw = source.read_bytes()
@@ -423,6 +467,11 @@ class DurableSyncQueue:
                     current_max = max(min_size, current_max - 120)
                     continue
                 break
+        if len(optimized) > 300 * 1024:
+            raise PermanentSyncError(
+                "No se pudo reducir la foto " + str(attachment["tipo"]) +
+                " a 300 KB; utiliza otra fotografía con menos detalle"
+            )
         return {
             "tipo": str(attachment["tipo"]),
             "file_base64": base64.b64encode(optimized).decode("utf-8"),
@@ -446,6 +495,8 @@ class DurableSyncQueue:
                 "no autorizado", "rol no permitido", "falta " ,
                 "estado no permitido", "transición", "credenciales",
                 "usuario no encontrado", "pin inválido",
+                "no hay publicaciones pendientes", "foto demasiado pesada",
+                "formato de imagen no permitido", "http 413",
             )
             if any(marker in message.lower() for marker in permanent_markers):
                 raise PermanentSyncError(message) from exc

@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
-import requests
 import streamlit as st
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -31,7 +30,7 @@ ESTADOS_CIERRE = [
     "rechazado_ejecutivo",
 ]
 BANDEJAS_ADMINISTRATIVA = {
-    "Pendientes por gestionar": ["validado_supervisor"],
+    "Pendientes por gestionar": ["medido_confirmado", "validado_supervisor"],
     "Enviados a ejecutiva": ["listo_para_ejecutivo"],
     "En gestión ejecutiva": ["en_gestion_ejecutivo"],
     "Cerrados": ["resuelto", "rechazado_ml", "rechazado_ejecutivo"],
@@ -187,18 +186,6 @@ def api_mark_sku_no_stock(sku: str, operador: str, usuario: str, comentario: str
     return result
 
 @st.cache_data(ttl=15, show_spinner=False)
-def api_get_pending_validation(limit: int = 200) -> pd.DataFrame:
-    data = api_post({"action": "get_pending_validation", "limit": limit}, timeout=120)
-    return pd.DataFrame(data.get("items", []))
-
-
-@st.cache_data(ttl=15, show_spinner=False)
-def api_get_pending_validation_grouped_by_sku(limit: int = 200) -> pd.DataFrame:
-    data = api_post({"action": "get_pending_validation_grouped_by_sku", "limit": limit}, timeout=120)
-    return pd.DataFrame(data.get("items", []))
-
-
-@st.cache_data(ttl=15, show_spinner=False)
 def api_get_administrative_queue(statuses: List[str], limit: int = 300) -> pd.DataFrame:
     data = api_post(
         {"action": "get_administrative_queue", "statuses": statuses, "limit": limit},
@@ -215,18 +202,6 @@ def api_get_case_detail(sku: str, mlc: str) -> Dict[str, Any]:
 @st.cache_data(ttl=20, show_spinner=False)
 def api_get_case_detail_by_sku(sku: str) -> Dict[str, Any]:
     return api_post({"action": "get_case_detail_by_sku", "sku": sku}, timeout=120)
-
-
-@st.cache_data(ttl=30, show_spinner=False)
-def api_get_evidencias(sku: str, mlc: str) -> pd.DataFrame:
-    data = api_post({"action": "get_evidencias", "sku": sku, "mlc": mlc}, timeout=120)
-    return pd.DataFrame(data.get("data", []))
-
-
-@st.cache_data(ttl=30, show_spinner=False)
-def api_get_evidencias_by_sku(sku: str) -> pd.DataFrame:
-    data = api_post({"action": "get_evidencias_by_sku", "sku": sku}, timeout=120)
-    return pd.DataFrame(data.get("data", []))
 
 
 def api_login_with_pin(usuario: str, pin: str) -> Dict[str, Any]:
@@ -257,61 +232,38 @@ def api_assign_tasks_grouped_by_sku(items: List[Dict[str, str]], operador: str, 
     result["assigned"] = len(items)
     return result
 
-def api_save_measurement_with_photos_by_sku(
+def api_save_measurement_by_sku(
     sku: str,
-    operador: str,
     alto_real_cm: float,
     ancho_real_cm: float,
     profundidad_real_cm: float,
     peso_real_kg: float,
-    observacion_operador: str,
-    foto_alto,
-    foto_ancho,
-    foto_profundidad,
-    foto_peso,
+    observacion: str = "",
 ) -> Dict[str, Any]:
-    payload = {
-        "sku": sku,
-        "operador": operador,
-        "alto_real_cm": alto_real_cm,
-        "ancho_real_cm": ancho_real_cm,
-        "profundidad_real_cm": profundidad_real_cm,
-        "peso_real_kg": peso_real_kg,
-        "observacion_operador": observacion_operador,
-        "auth": current_api_auth(),
-    }
-    job_id = SYNC_QUEUE.enqueue_with_uploaded_files(
-        "save_measurement_with_photos_by_sku",
-        payload,
-        [
-            ("alto", foto_alto),
-            ("ancho", foto_ancho),
-            ("profundidad", foto_profundidad),
-            ("peso", foto_peso),
-        ],
-        entity_key=f"measurement_sku:{sku}",
-    )
-    return {
-        "ok": True,
-        "queued": True,
-        "job_id": job_id,
-        "medicion_id": "pendiente",
-        "publicaciones_afectadas": "en cola",
-    }
-
-def api_validate_measurement_by_sku(sku: str, supervisor: str, aprobar: bool, comentario: str) -> Dict[str, Any]:
-    result = enqueue_api_action(
-        "validate_measurement_by_sku",
+    """Encola medición sin archivos; Apps Script la confirma inmediatamente al procesarla."""
+    return enqueue_api_action(
+        "save_measurement_by_sku",
         {
             "sku": sku,
-            "supervisor": supervisor,
-            "aprobar": aprobar,
-            "comentario": comentario,
+            "alto_real_cm": alto_real_cm,
+            "ancho_real_cm": ancho_real_cm,
+            "profundidad_real_cm": profundidad_real_cm,
+            "peso_real_kg": peso_real_kg,
+            "observacion_operador": observacion,
         },
-        entity_key=f"validation_sku:{sku}",
+        entity_key=f"measurement_sku:{sku}",
     )
-    result["affected"] = "en cola"
-    return result
+
+
+def api_migrate_legacy_measurements() -> Dict[str, Any]:
+    return enqueue_api_action("migrate_legacy_measurements", {}, entity_key="migrate_legacy_measurements")
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def api_get_measurement_queue(query: str = "") -> pd.DataFrame:
+    data = api_post({"action": "get_measurement_queue", "query": query}, timeout=120)
+    return pd.DataFrame(data.get("items", []))
+
 
 def api_update_status(
     sku: str,
@@ -669,13 +621,10 @@ def clear_caches(include_session_queues: bool = False) -> None:
     api_get_admin_snapshot.clear()
     api_get_tasks_by_operator.clear()
     api_get_tasks_by_operator_grouped_by_sku.clear()
-    api_get_pending_validation.clear()
-    api_get_pending_validation_grouped_by_sku.clear()
+    api_get_measurement_queue.clear()
     api_get_administrative_queue.clear()
     api_get_case_detail.clear()
     api_get_case_detail_by_sku.clear()
-    api_get_evidencias.clear()
-    api_get_evidencias_by_sku.clear()
     api_get_active_operators.clear()
     if include_session_queues:
         for key in (
@@ -683,13 +632,10 @@ def clear_caches(include_session_queues: bool = False) -> None:
             "admin_queue_sku_df",
             "admin_queue_signature",
             "admin_queue_cached_version",
-            "supervisor_queue_df",
-            "supervisor_queue_df_version",
         ):
             st.session_state.pop(key, None)
         st.session_state["admin_queue_version"] = st.session_state.get("admin_queue_version", 0) + 1
-        st.session_state["supervisor_queue_version"] = st.session_state.get("supervisor_queue_version", 0) + 1
-
+    
 
 def reconcile_completed_syncs() -> None:
     revision = SYNC_QUEUE.revision()
@@ -724,7 +670,7 @@ def active_pending_entities(namespace: str) -> set[str]:
 
 def get_allowed_admin_status_transitions(estado_actual: str) -> List[str]:
     estado_actual = str(estado_actual or "").strip()
-    if estado_actual == "validado_supervisor":
+    if estado_actual in {"medido_confirmado", "validado_supervisor"}:
         return ["listo_para_ejecutivo", "en_gestion_ejecutivo", "resuelto", "rechazado_ml", "rechazado_ejecutivo"]
     if estado_actual == "listo_para_ejecutivo":
         return ["en_gestion_ejecutivo", "resuelto", "rechazado_ml", "rechazado_ejecutivo"]
@@ -785,34 +731,6 @@ def validate_bulk_admin_status_change(
             validos.append(caso)
 
     return validos, bloqueados
-
-
-def refresh_supervisor_queue(limit: int = 300, force: bool = False) -> pd.DataFrame:
-    cache_key = "supervisor_queue_df"
-    version_key = "supervisor_queue_version"
-    current_version = st.session_state.get(version_key, 0)
-    cached_df = st.session_state.get(cache_key)
-    cached_version = st.session_state.get(f"{cache_key}_version")
-
-    if (not force) and isinstance(cached_df, pd.DataFrame) and cached_version == current_version:
-        return cached_df.copy()
-
-    df = safe_df(api_get_pending_validation_grouped_by_sku(limit=limit))
-    st.session_state[cache_key] = df.copy()
-    st.session_state[f"{cache_key}_version"] = current_version
-    return df
-
-
-def bump_supervisor_queue_version() -> None:
-    st.session_state["supervisor_queue_version"] = st.session_state.get("supervisor_queue_version", 0) + 1
-
-
-def remove_supervisor_sku_from_queue(sku: str) -> None:
-    cache_key = "supervisor_queue_df"
-    cached_df = st.session_state.get(cache_key)
-    if isinstance(cached_df, pd.DataFrame) and not cached_df.empty:
-        remaining = cached_df[cached_df["sku"].astype(str) != str(sku)].reset_index(drop=True)
-        st.session_state[cache_key] = remaining
 
 
 def get_admin_filter_signature(query: str, estados: Optional[List[str]], operador: str) -> tuple:
@@ -903,6 +821,7 @@ def badge_estado(estado: str) -> str:
         "requiere_nueva_evidencia": "#f97316",
         "medido_pendiente_validacion": "#3b82f6",
         "validado_supervisor": "#10b981",
+        "medido_confirmado": "#10b981",
         "listo_para_ejecutivo": "#6366f1",
         "en_gestion_ejecutivo": "#8b5cf6",
         "resuelto": "#16a34a",
@@ -923,9 +842,18 @@ def show_kpi_row_from_counts(counts: Dict[str, Any]) -> None:
     with c2:
         st.metric("Pendiente medición", int(counts.get("pendiente_medicion", 0)))
     with c3:
-        st.metric("Pendiente validación", int(counts.get("medido_pendiente_validacion", 0)))
+        st.metric("Medidos confirmados", int(counts.get("medido_confirmado", 0)))
     with c4:
-        st.metric("Pendiente gestión administrativa", int(counts.get("validado_supervisor", 0)))
+        st.metric("Pendiente gestión administrativa", int(counts.get("validado_supervisor", 0)) + int(counts.get("medido_confirmado", 0)))
+
+
+def to_excel_bytes(df: pd.DataFrame) -> bytes:
+    """Exporta asignaciones como respaldo auditable, sin alterar Google Sheets."""
+    from io import BytesIO
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="Asignaciones", index=False)
+    return buffer.getvalue()
 
 
 def build_ejecutiva_excel_bytes(df: pd.DataFrame, seller_id: str) -> bytes:
@@ -1002,9 +930,9 @@ def build_comparativas_excel_bytes(df: pd.DataFrame) -> bytes:
         "peso_real_kg",
         "estado_actual",
         "operador_asignado",
-        "supervisor",
         "fecha_ultima_medicion",
-        "fecha_validacion",
+        "fecha_confirmacion_medida",
+        "confirmada_por",
     ]
 
     header_fill = PatternFill(fill_type="solid", fgColor="D9EAF7")
@@ -1081,71 +1009,15 @@ def render_case_summary(case: Dict[str, Any]) -> None:
         st.markdown(
             f"**Real:** {case.get('alto_real_cm', '')} x {case.get('ancho_real_cm', '')} x {case.get('profundidad_real_cm', '')} cm | {case.get('peso_real_kg', '')} kg"
         )
-        st.markdown(f"**Operador:** {case.get('operador_asignado', '')}")
-        st.markdown(f"**Supervisor:** {case.get('supervisor', '')}")
+        st.markdown(f"**Asignado originalmente a:** {case.get('operador_asignado', '') or 'Sin asignación'}")
+        st.markdown(f"**Medido y confirmado por:** {case.get('confirmada_por', '')}")
 
     obs_operador = case.get("observacion_operador", "")
     obs_admin = case.get("observacion_admin", "")
     if obs_operador:
         st.info(f"Observación operador: {obs_operador}")
     if obs_admin:
-        st.info(f"Observación admin/supervisor: {obs_admin}")
-
-
-def build_drive_view_url(row) -> str:
-    file_id = str(row.get("drive_file_id", "") or "").strip()
-    if file_id:
-        return f"https://drive.google.com/uc?export=view&id={file_id}"
-
-    drive_link = str(row.get("drive_link", "") or "").strip()
-    if "id=" in drive_link:
-        return drive_link
-
-    return drive_link
-
-
-def render_drive_image(row):
-    url = build_drive_view_url(row)
-    if not url:
-        st.warning("Sin link")
-        return
-
-    try:
-        headers = {"User-Agent": "Mozilla/5.0"}
-        resp = requests.get(url, headers=headers, timeout=30)
-        resp.raise_for_status()
-        st.image(resp.content, use_container_width=True)
-    except Exception:
-        st.warning("No se pudo mostrar imagen")
-
-
-def render_evidencias(evidencias: pd.DataFrame) -> None:
-    st.markdown("### Evidencia fotográfica")
-    if evidencias.empty:
-        st.warning("No hay fotos disponibles")
-        return
-
-    evidencias = evidencias.copy()
-    if "tipo_foto" not in evidencias.columns:
-        st.warning("Las evidencias recibidas no incluyen el campo tipo_foto")
-        return
-    evidencias["tipo_foto"] = evidencias["tipo_foto"].astype(str).str.lower()
-    if "fecha_carga" in evidencias.columns:
-        evidencias = evidencias.sort_values("fecha_carga")
-    evidencias = evidencias.drop_duplicates(subset=["tipo_foto"], keep="last")
-
-    orden = ["alto", "ancho", "profundidad", "peso"]
-    mapa = {str(r["tipo_foto"]).lower(): r for _, r in evidencias.iterrows()}
-    cols = st.columns(4)
-
-    for i, tipo in enumerate(orden):
-        with cols[i]:
-            st.markdown(f"**{tipo.upper()}**")
-            row = mapa.get(tipo)
-            if row is None:
-                st.warning("Falta foto")
-                continue
-            render_drive_image(row)
+        st.info(f"Observación administrativa: {obs_admin}")
 
 
 def require_login() -> Dict[str, Any]:
@@ -1168,11 +1040,6 @@ def require_login() -> Dict[str, Any]:
         except Exception as e:
             st.error(f"No se pudo iniciar sesión: {e}")
     st.stop()
-
-def toggle_evidencias(case_key: str) -> None:
-    current = st.session_state.get(case_key, False)
-    st.session_state[case_key] = not current
-
 
 # =========================================================
 # AUTH / SIDEBAR
@@ -1313,15 +1180,13 @@ with st.sidebar:
         st.rerun()
 
 if rol == "admin":
-    opciones_modulo = ["Administrador", "Operador", "Supervisor", "Administrativa"]
-elif rol == "operador":
-    opciones_modulo = ["Operador"]
-elif rol == "supervisor":
-    opciones_modulo = ["Supervisor"]
+    opciones_modulo = ["Administrador", "Medición", "Administrativa"]
+elif rol in {"operador", "supervisor", "medidor"}:
+    opciones_modulo = ["Medición"]
 elif rol == "administrativa":
     opciones_modulo = ["Administrativa"]
 else:
-    st.error("Tu usuario tiene un rol no reconocido. Solicita al administrador corregirlo en la hoja usuarios.")
+    st.error("Tu usuario tiene un rol no reconocido. Revisa la hoja usuarios.")
     st.stop()
 
 modo = st.sidebar.radio("Módulo", opciones_modulo)
@@ -1384,46 +1249,44 @@ if modo == "Administrador":
 
     st.caption(f"Resultados encontrados: {len(df_filtrado_sku)} SKUs | {len(df_filtrado_pub)} publicaciones")
 
-    st.subheader("Asignación de tareas por SKU")
-    with st.form("admin_assign_form"):
-        operador_destino = st.text_input(
-            "Asignar a operador",
-            value="",
-            placeholder="Escribe el mismo nombre o código que usará el operador",
-        )
-        cols_view = [c for c in ["sku", "titulo", "ventas", "estado_actual", "operador_asignado", "publicaciones_count"] if c in df_filtrado_sku.columns]
-        edited = st.data_editor(
-            df_filtrado_sku[cols_view].assign(seleccionar=False),
-            use_container_width=True,
-            hide_index=True,
-            column_config={"seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False)},
-            disabled=cols_view,
-            key="admin_editor_asignacion_sku",
-        )
-        asignar_btn = st.form_submit_button("Asignar SKUs seleccionados", use_container_width=True)
-
-    if asignar_btn:
-        if not operador_destino.strip():
-            st.warning("Debes indicar el nombre del operador")
-        else:
-            seleccionados = edited[edited["seleccionar"] == True]  # noqa: E712
-            if seleccionados.empty:
-                st.warning("No seleccionaste SKUs")
-            else:
-                items = seleccionados[["sku"]].to_dict(orient="records")
-                try:
-                    result = api_assign_tasks_grouped_by_sku(items, operador_destino.strip(), usuario_actual)
-                    update_admin_queue_after_assignment(
-                        [str(x) for x in seleccionados["sku"].astype(str).tolist()],
-                        operador_destino.strip(),
-                    )
-                    st.success(
-                        f"Asignación enviada a segundo plano para {result.get('assigned', 0)} SKU(s). "
-                        f"Trabajo: {result.get('job_id', '')[:8]}"
-                    )
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"No se pudo asignar: {e}")
+    st.info(
+        "Las tareas existentes mantienen su asignación original, prioridad y fecha en Google Sheets. "
+        "El encargado puede medirlas sin fotografías ni autorización de supervisor. "
+        "Los SKU nuevos también se pueden medir sin asignación previa."
+    )
+    with st.expander("Consultar asignaciones actuales (solo lectura)"):
+        try:
+            asignaciones = safe_df(api_get_admin_queue(
+                query="", estados=["pendiente_medicion", "requiere_nueva_evidencia"],
+                operador="", limit=1000000,
+            ))
+            if not asignaciones.empty and "operador_asignado" in asignaciones.columns:
+                asignaciones = asignaciones.loc[
+                    asignaciones["operador_asignado"].fillna("").astype(str).str.strip().ne("")
+                ]
+            cols_asignacion = [
+                "sku", "mlc", "titulo", "operador_asignado", "fecha_asignacion",
+                "prioridad", "estado_actual"
+            ]
+            cols_asignacion = [c for c in cols_asignacion if c in asignaciones.columns]
+            st.caption(f"Publicaciones pendientes con asignación conservada: {len(asignaciones)}")
+            if not asignaciones.empty:
+                st.dataframe(asignaciones[cols_asignacion], use_container_width=True, hide_index=True)
+                st.download_button(
+                    "Exportar asignaciones actuales (.xlsx)",
+                    data=to_excel_bytes(asignaciones[cols_asignacion]),
+                    file_name="Aurora_Asignaciones_Vigentes.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+        except Exception as e:
+            st.warning(f"No fue posible consultar las asignaciones: {e}")
+    legacy_count = int(counts.get("medido_pendiente_validacion", 0))
+    if legacy_count:
+        with st.expander(f"Migrar {legacy_count} publicaciones antiguas pendientes de supervisor"):
+            st.warning("Esta acción confirma únicamente las mediciones antiguas con valores reales completos y conserva su historial.")
+            if st.button("Migrar mediciones históricas", key="migrate_legacy_button"):
+                result = api_migrate_legacy_measurements()
+                st.info(f"Migración puesta en cola: {result.get('job_id', '')[:8]}. Recarga desde Sheets para consultar el resultado.")
 
     st.subheader("Precios resueltos")
     df_resueltos = safe_df(
@@ -1503,24 +1366,35 @@ if modo == "Administrador":
 # =========================================================
 # OPERADOR
 # =========================================================
-elif modo == "Operador":
-    st.title("Módulo Operador PDA")
+elif modo == "Medición":
+    st.title("Medición directa de productos")
+    st.caption("El encargado registra y confirma las medidas, sin fotografías ni revisión de supervisor.")
+    trabajos = st.session_state.get("pending_sync_operator_measurement", {})
+    if isinstance(trabajos, dict) and trabajos:
+        st.markdown("#### Estado de las últimas mediciones")
+        if st.button("Actualizar estados", key="refresh_measurement_sync", use_container_width=True):
+            st.rerun()
+        for sku_trabajo, id_trabajo in list(trabajos.items())[-5:]:
+            trabajo = SYNC_QUEUE.get_job(str(id_trabajo))
+            if not trabajo:
+                st.warning(f"SKU {sku_trabajo}: registro local no encontrado.")
+                continue
+            estado_trabajo = str(trabajo.get("status", ""))
+            if estado_trabajo == "done":
+                st.success(f"SKU {sku_trabajo}: medición confirmada en Google Sheets.")
+            elif estado_trabajo == "error":
+                st.error(f"SKU {sku_trabajo}: medición NO guardada. {trabajo.get('last_error', '')}")
+                if st.button(f"Reintentar SKU {sku_trabajo}", key=f"retry_measurement_{id_trabajo}"):
+                    SYNC_QUEUE.retry_failed([str(id_trabajo)])
+                    st.rerun()
+            else:
+                st.info(f"SKU {sku_trabajo}: sincronización {'en proceso' if estado_trabajo == 'processing' else 'pendiente'}. No duplicar envío.")
 
-    nombre_operador = st.text_input(
-        "Nombre operador",
-        value=st.session_state.get("nombre_operador", operador_codigo),
-        key="nombre_operador",
-        placeholder="Escribe el nombre o código del operador",
-    )
-
-    if not nombre_operador.strip():
-        st.warning("Debes indicar un operador para procesar la tarea")
-        st.stop()
-
+    nombre_operador = usuario_actual
     try:
-        tareas = api_get_tasks_by_operator_grouped_by_sku(nombre_operador.strip())
+        tareas = api_get_measurement_queue()
     except Exception as e:
-        st.error(f"No se pudo cargar tareas: {e}")
+        st.error(f"No se pudo cargar la lista de productos pendientes: {e}")
         st.stop()
 
     tareas = safe_df(tareas)
@@ -1564,18 +1438,34 @@ elif modo == "Operador":
                 return 3
 
             tareas["_stock_rank"] = tareas.apply(inventory_sort_rank, axis=1)
+            tareas["_asignada_orden"] = tareas["operador_asignado"].fillna("").astype(str).str.strip().ne("") if "operador_asignado" in tareas.columns else False
             tareas = tareas.sort_values(
-                ["_stock_rank", "_sin_stock_order", "sku"],
-                ascending=[True, True, True],
-            ).drop(columns=["_stock_rank"])
+                ["_stock_rank", "_sin_stock_order", "_asignada_orden", "sku"],
+                ascending=[True, True, False, True],
+            ).drop(columns=["_stock_rank", "_asignada_orden"])
         else:
+            tareas["_asignada_orden"] = tareas["operador_asignado"].fillna("").astype(str).str.strip().ne("") if "operador_asignado" in tareas.columns else False
             tareas = tareas.sort_values(
-                ["_sin_stock_order", "sku"],
-                ascending=[True, True],
-            )
+                ["_sin_stock_order", "_asignada_orden", "sku"],
+                ascending=[True, False, True],
+            ).drop(columns=["_asignada_orden"])
 
     total_tareas_operador = len(tareas)
-    st.metric("Mis SKUs pendientes", total_tareas_operador)
+    asignados_actuales = tareas["operador_asignado"].fillna("").astype(str).str.strip().ne("") if "operador_asignado" in tareas.columns else pd.Series(False, index=tareas.index)
+    c_total, c_asignados, c_sin_asignar = st.columns(3)
+    c_total.metric("SKU pendientes", total_tareas_operador)
+    c_asignados.metric("Con asignación anterior", int(asignados_actuales.sum()))
+    c_sin_asignar.metric("Sin asignación", int((~asignados_actuales).sum()))
+
+    filtro_asignacion = st.selectbox(
+        "Ver tareas",
+        ["Todas", "Con asignación anterior", "Sin asignación"],
+        key="filtro_asignacion_v2",
+    )
+    if filtro_asignacion == "Con asignación anterior":
+        tareas = tareas.loc[asignados_actuales].copy()
+    elif filtro_asignacion == "Sin asignación":
+        tareas = tareas.loc[~asignados_actuales].copy()
 
     if inventory_loaded and not tareas.empty:
         con_stock_count = int(tareas["_stock_positive"].sum())
@@ -1621,7 +1511,7 @@ elif modo == "Operador":
 
     if tareas.empty:
         if total_tareas_operador:
-            st.info("No hay SKU que coincidan con el filtro de inventario seleccionado")
+            st.info("No hay SKU que coincidan con los filtros de asignación/inventario seleccionados")
         else:
             st.info("No tienes tareas pendientes")
         st.stop()
@@ -1631,9 +1521,11 @@ elif modo == "Operador":
         stock_marker = ""
         if inventory_loaded:
             stock_marker = f" | STOCK: {format_inventory_stock(row.get('stock_inventario'))}"
+        asignado = str(row.get("operador_asignado", "") or "").strip()
+        etiqueta_asignado = f" | Asignado a: {asignado}" if asignado else " | Sin asignación"
         return (
             f"{row['sku']}{marker}{stock_marker} | {row['titulo']} | "
-            f"{row.get('publicaciones_count', 0)} publicaciones"
+            f"{row.get('publicaciones_count', 0)} publicaciones{etiqueta_asignado}"
         )
 
     tareas["label"] = tareas.apply(build_operator_label, axis=1)
@@ -1650,7 +1542,8 @@ elif modo == "Operador":
         st.markdown(f"**SKU:** {fila['sku']}")
         st.markdown(f"**Título:** {fila['titulo']}")
         st.markdown(f"**Publicaciones asociadas:** {fila.get('publicaciones_count', '')}")
-        st.markdown(f"**Operador:** {nombre_operador.strip()}")
+        st.markdown(f"**Asignación anterior:** {fila.get('operador_asignado', '') or 'Sin asignación'}")
+        st.markdown(f"**Medición actual a cargo de:** {nombre_operador.strip()}")
     with c2:
         st.markdown(f"**Peso ML:** {fila.get('peso_ml_kg', '')} kg")
         st.markdown(
@@ -1755,45 +1648,22 @@ elif modo == "Operador":
                 key=f"peso_real_fast_{form_nonce}",
             )
 
-        observacion = st.text_area("Observación operador", key=f"observacion_operador_fast_{form_nonce}")
-        st.markdown("### Fotos de respaldo")
-        foto_alto = st.file_uploader("Foto alto", type=["jpg", "jpeg", "png"], key=f"foto_alto_fast_{form_nonce}")
-        foto_ancho = st.file_uploader("Foto ancho", type=["jpg", "jpeg", "png"], key=f"foto_ancho_fast_{form_nonce}")
-        foto_profundidad = st.file_uploader("Foto profundidad", type=["jpg", "jpeg", "png"], key=f"foto_profundidad_fast_{form_nonce}")
-        foto_peso = st.file_uploader("Foto peso", type=["jpg", "jpeg", "png"], key=f"foto_peso_fast_{form_nonce}")
-        submitted = st.form_submit_button("Guardar medición del SKU y subir fotos", use_container_width=True)
+        observacion = st.text_area("Observaciones (opcional)", key=f"observacion_operador_fast_{form_nonce}")
+        submitted = st.form_submit_button("Guardar y confirmar medición", use_container_width=True)
 
     if submitted:
-        faltantes = []
-        if foto_alto is None:
-            faltantes.append("alto")
-        if foto_ancho is None:
-            faltantes.append("ancho")
-        if foto_profundidad is None:
-            faltantes.append("profundidad")
-        if foto_peso is None:
-            faltantes.append("peso")
-
-        if faltantes:
-            st.error(f"Faltan fotos obligatorias: {', '.join(faltantes)}")
-            st.stop()
         if min(float(alto), float(ancho), float(profundidad), float(peso)) <= 0:
             st.error("Todas las medidas y el peso deben ser mayores que cero")
             st.stop()
 
         try:
-            result = api_save_measurement_with_photos_by_sku(
+            result = api_save_measurement_by_sku(
                 sku=str(fila["sku"]),
-                operador=nombre_operador.strip(),
                 alto_real_cm=float(alto),
                 ancho_real_cm=float(ancho),
                 profundidad_real_cm=float(profundidad),
                 peso_real_kg=float(peso),
-                observacion_operador=observacion,
-                foto_alto=foto_alto,
-                foto_ancho=foto_ancho,
-                foto_profundidad=foto_profundidad,
-                foto_peso=foto_peso,
+                observacion=observacion,
             )
             remember_pending(
                 "operator_measurement",
@@ -1802,132 +1672,13 @@ elif modo == "Operador":
             )
             st.session_state["operador_form_nonce"] = st.session_state.get("operador_form_nonce", 0) + 1
             st.success(
-                "Medición recibida. Las fotos y los datos se están procesando en segundo plano. "
+                "Medición enviada a sincronización; todavía NO confirmada en Google. "
+                "Revisa el estado real arriba. "
                 f"Trabajo: {str(result.get('job_id', ''))[:8]}"
             )
             st.rerun()
         except Exception as e:
-            st.error(f"No se pudo guardar la medición/fotos: {e}")
-
-
-# =========================================================
-# SUPERVISOR
-# =========================================================
-elif modo == "Supervisor":
-    st.title("Módulo Supervisor")
-
-    supervisor_flash = st.session_state.pop("supervisor_flash", None)
-    if isinstance(supervisor_flash, dict):
-        flash_message = supervisor_flash.get("message", "")
-        if supervisor_flash.get("type") == "warning":
-            st.warning(flash_message)
-        else:
-            st.success(flash_message)
-
-    try:
-        pendientes = refresh_supervisor_queue(limit=300)
-    except Exception as e:
-        st.error(f"No se pudo cargar la bandeja: {e}")
-        st.stop()
-
-    pendientes = safe_df(pendientes)
-    st.metric("SKUs pendientes validación", len(pendientes))
-
-    if pendientes.empty:
-        st.info("No hay mediciones pendientes de validación")
-        st.stop()
-
-    pendientes["label"] = pendientes.apply(lambda r: f"{r['sku']} | {r['titulo']} | {r.get('publicaciones_count', 0)} publicaciones", axis=1)
-    labels = pendientes["label"].tolist()
-
-    selected_label_key = "supervisor_selected_label"
-    if st.session_state.get(selected_label_key) not in labels:
-        st.session_state[selected_label_key] = labels[0]
-
-    selected_label = st.selectbox("SKU a revisar", labels, key=selected_label_key)
-    fila = pendientes[pendientes["label"] == selected_label].iloc[0]
-
-    fallback_case = fila.to_dict()
-    detail = {}
-    try:
-        detail = api_get_case_detail_by_sku(str(fila["sku"]))
-    except Exception:
-        detail = {}
-
-    case = normalize_case_payload(detail, fallback_case)
-    render_case_summary(case)
-
-    comp = pd.DataFrame(
-        [
-            ["Alto (cm)", case.get("alto_ml_cm", ""), case.get("alto_real_cm", "")],
-            ["Ancho (cm)", case.get("ancho_ml_cm", ""), case.get("ancho_real_cm", "")],
-            ["Profundidad (cm)", case.get("profundidad_ml_cm", ""), case.get("profundidad_real_cm", "")],
-            ["Peso (kg)", case.get("peso_ml_kg", ""), case.get("peso_real_kg", "")],
-        ],
-        columns=["Campo", "ML", "Real"],
-    )
-    st.dataframe(comp, use_container_width=True, hide_index=True)
-
-    evid_key = f"show_evid_supervisor_{fila['sku']}"
-    st.button(
-        "Ver evidencias" if not st.session_state.get(evid_key, False) else "Ocultar evidencias",
-        use_container_width=False,
-        on_click=toggle_evidencias,
-        args=(evid_key,),
-        key=f"btn_{evid_key}",
-    )
-
-    if st.session_state.get(evid_key, False):
-        try:
-            evidencias = api_get_evidencias_by_sku(str(fila["sku"]))
-        except Exception:
-            evidencias = pd.DataFrame(detail.get("evidencias", []))
-        render_evidencias(evidencias)
-
-    with st.form(f"supervisor_action_form_{fila['sku']}"):
-        comentario = st.text_area("Comentario supervisor", key=f"comentario_supervisor_{fila['sku']}")
-        c1, c2 = st.columns(2)
-        aprobar = c1.form_submit_button("Aprobar SKU", use_container_width=True)
-        devolver = c2.form_submit_button("Solicitar nueva evidencia", use_container_width=True)
-
-    if aprobar:
-        try:
-            result = api_validate_measurement_by_sku(str(fila["sku"]), usuario_actual, True, comentario)
-            remove_supervisor_sku_from_queue(str(fila["sku"]))
-            # No modificar st.session_state[selected_label_key] después de crear el selectbox.
-            # Streamlit lo bloquea y genera: cannot be modified after the widget is instantiated.
-            # En el siguiente rerun, el bloque previo al selectbox corregirá la selección si ya no existe.
-            bump_supervisor_queue_version()
-            st.session_state["supervisor_flash"] = {
-                "type": "success",
-                "message": f"Aprobación enviada a segundo plano. Trabajo: {str(result.get('job_id', ''))[:8]}",
-            }
-        except Exception as e:
-            st.error(f"No se pudo aprobar: {e}")
-        else:
-            st.rerun()
-
-    if devolver:
-        try:
-            result = api_validate_measurement_by_sku(
-                str(fila["sku"]),
-                usuario_actual,
-                False,
-                comentario or "Se solicita nueva evidencia",
-            )
-            remove_supervisor_sku_from_queue(str(fila["sku"]))
-            # No modificar st.session_state[selected_label_key] después de crear el selectbox.
-            # Streamlit lo bloquea y genera: cannot be modified after the widget is instantiated.
-            # En el siguiente rerun, el bloque previo al selectbox corregirá la selección si ya no existe.
-            bump_supervisor_queue_version()
-            st.session_state["supervisor_flash"] = {
-                "type": "warning",
-                "message": f"Solicitud de nueva evidencia enviada a segundo plano. Trabajo: {str(result.get('job_id', ''))[:8]}",
-            }
-        except Exception as e:
-            st.error(f"No se pudo devolver: {e}")
-        else:
-            st.rerun()
+            st.error(f"No se pudo guardar la medición: {e}")
 
 
 # =========================================================
@@ -1984,8 +1735,8 @@ elif modo == "Administrativa":
     st.subheader("Bandeja de trabajo")
     cols = [
         c for c in [
-            "sku", "mlc", "titulo", "estado_actual", "operador_asignado", "supervisor",
-            "fecha_validacion", "ticket_ejecutivo"
+            "sku", "mlc", "titulo", "estado_actual", "operador_asignado", "confirmada_por",
+            "fecha_confirmacion_medida", "ticket_ejecutivo"
         ] if c in cola.columns
     ]
     st.dataframe(cola[cols], use_container_width=True, hide_index=True)
@@ -2143,22 +1894,6 @@ elif modo == "Administrativa":
 
     case = normalize_case_payload(detail, fallback_case)
     render_case_summary(case)
-
-    evid_key = f"show_evid_admina_{fila['sku']}_{fila['mlc']}"
-    st.button(
-        "Ver evidencias" if not st.session_state.get(evid_key, False) else "Ocultar evidencias",
-        use_container_width=False,
-        on_click=toggle_evidencias,
-        args=(evid_key,),
-        key=f"btn_{evid_key}",
-    )
-
-    if st.session_state.get(evid_key, False):
-        try:
-            evidencias = api_get_evidencias(str(fila["sku"]), str(fila["mlc"]))
-        except Exception:
-            evidencias = pd.DataFrame(detail.get("evidencias", []))
-        render_evidencias(evidencias)
 
     st.markdown("### Acción administrativa")
     estado_actual = str(case.get("estado_actual", ""))
