@@ -261,6 +261,116 @@ def api_search_assignment_candidates(query: str = "", limit: int = 200) -> Dict[
     )
 
 
+def build_assignment_candidates_from_publications(
+    publications: pd.DataFrame, query: str, limit: int = 300
+) -> Dict[str, Any]:
+    """Fallback de búsqueda global: agrupa TODOS los MLC de cada SKU.
+
+    Consulta solo datos existentes; nunca escribe ni reinicia asignaciones.
+    Se emplea cuando Apps Script no tiene disponible la búsqueda V2.2.
+    """
+    df = publications if isinstance(publications, pd.DataFrame) else pd.DataFrame()
+    query_norm = normalize_identifier(query).casefold().strip()
+    grouped: Dict[str, Dict[str, Any]] = {}
+    publicaciones_validas = 0
+    for item in df.to_dict(orient="records"):
+        sku = normalize_identifier(item.get("sku", ""))
+        if not sku:
+            continue
+        publicaciones_validas += 1
+        mlc = normalize_identifier(item.get("mlc", ""))
+        titulo = str(item.get("titulo") or "").strip()
+        estado = str(item.get("estado_actual") or "").strip()
+        operador = str(item.get("operador_asignado") or "").strip()
+        key = sku.casefold()
+        if key not in grouped:
+            grouped[key] = {
+                "sku": sku, "titulo": titulo, "mlc": mlc,
+                "publicaciones_count": 0, "pendientes_total": 0,
+                "pendientes_sin_asignar": 0, "pendientes_con_asignacion": 0,
+                "no_elegibles": 0, "_estados": set(), "_operadores": set(),
+                "_match": False,
+            }
+        item_sku = grouped[key]
+        item_sku["publicaciones_count"] += 1
+        if not item_sku["titulo"] and titulo:
+            item_sku["titulo"] = titulo
+        if estado:
+            item_sku["_estados"].add(estado)
+        if operador:
+            item_sku["_operadores"].add(operador)
+        if estado in {"", "pendiente_medicion", "requiere_nueva_evidencia"}:
+            item_sku["pendientes_total"] += 1
+            item_sku["pendientes_con_asignacion" if operador else "pendientes_sin_asignar"] += 1
+        else:
+            item_sku["no_elegibles"] += 1
+        if not query_norm or any(
+            query_norm in field.casefold() for field in (sku, mlc, titulo)
+        ):
+            item_sku["_match"] = True
+    matches = [item for item in grouped.values() if item["_match"]]
+
+    def rank(item: Dict[str, Any]) -> tuple:
+        sku_lc = item["sku"].casefold()
+        if query_norm and sku_lc == query_norm:
+            score = 0
+        elif query_norm and sku_lc.startswith(query_norm):
+            score = 1
+        elif query_norm and query_norm in sku_lc:
+            score = 2
+        elif item["pendientes_sin_asignar"]:
+            score = 3
+        elif item["pendientes_con_asignacion"]:
+            score = 4
+        else:
+            score = 5
+        return (score, sku_lc)
+
+    matches.sort(key=rank)
+    items = []
+    for g in matches[: max(1, limit)]:
+        items.append({
+            **{k: v for k, v in g.items() if not k.startswith("_")},
+            "estados_presentes": ", ".join(sorted(g["_estados"])),
+            "operadores_actuales": ", ".join(sorted(g["_operadores"])),
+        })
+    return {
+        "ok": True, "items": items, "total_matches": len(matches),
+        "total_publicaciones": publicaciones_validas,
+        "displayed": len(items), "query": query,
+    }
+
+
+def search_assignment_candidates_resilient(
+    query: str, limit: int = 300
+) -> tuple[Dict[str, Any], bool]:
+    """Busca en V2.2 y, cuando no funciona, valida contra la base completa."""
+    failure: Optional[Exception] = None
+    try:
+        result = api_search_assignment_candidates(query=query, limit=limit)
+        if result.get("items"):
+            return result, False
+    except Exception as exc:
+        failure = exc
+
+    try:
+        # Nunca se usan los filtros del Panel Administrador para asignar.
+        all_publications = api_get_admin_queue(
+            query="", estados=[], operador="", limit=1000000
+        )
+        fallback = build_assignment_candidates_from_publications(
+            all_publications, query=query, limit=limit
+        )
+        return fallback, True
+    except Exception as backup_error:
+        if failure is not None:
+            raise RuntimeError(
+                f"Buscador principal: {failure}. "
+                f"Búsqueda alternativa: {backup_error}"
+            ) from backup_error
+        raise
+
+
 def api_save_measurement_by_sku(
     sku: str,
     alto_real_cm: float,
@@ -1244,370 +1354,453 @@ if aviso_operacion:
 # =========================================================
 if modo == "Administrador":
     st.title("Panel Administrador")
-    ultimo_resultado_asignacion = st.session_state.pop("ultimo_resultado_asignacion", None)
-    if isinstance(ultimo_resultado_asignacion, dict):
-        st.success(
-            f"Asignación guardada en Google Sheets: "
-            f"{ultimo_resultado_asignacion.get('skus_assigned', 0)} SKU(s), "
-            f"{ultimo_resultado_asignacion.get('assigned', 0)} publicación(es) actualizada(s)."
-        )
-        if ultimo_resultado_asignacion.get("skipped_existing"):
-            st.info(
-                f"{ultimo_resultado_asignacion['skipped_existing']} publicación(es) "
-                "ya estaban asignadas a otra persona y se conservaron. "
-                "Activa 'Permitir reasignación' para cambiarlas."
+    st.caption("Versión 2.4 · panel simplificado, con asignación por tabla como en la versión original")
+
+    previous_assignment = st.session_state.pop("ultimo_resultado_asignacion", None)
+    if isinstance(previous_assignment, dict):
+        updated_skus = int(previous_assignment.get("skus_assigned", 0))
+        updated_publications = int(previous_assignment.get("assigned", 0))
+        if updated_publications:
+            st.success(
+                f"Asignación confirmada en Google Sheets: {updated_skus} SKU y "
+                f"{updated_publications} publicaciones actualizadas."
             )
-        if ultimo_resultado_asignacion.get("already_assigned"):
-            st.caption(
-                f"{ultimo_resultado_asignacion['already_assigned']} publicación(es) ya tenían "
-                "el responsable solicitado; no se modificaron."
-            )
-        if ultimo_resultado_asignacion.get("not_found_skus"):
+        else:
+            st.info("La solicitud se procesó, pero no había publicaciones pendientes que cambiar.")
+        if previous_assignment.get("skipped_existing"):
             st.warning(
-                "SKU sin coincidencias pendientes: " +
-                ", ".join(ultimo_resultado_asignacion["not_found_skus"][:20])
+                f"{previous_assignment['skipped_existing']} publicaciones conservaron a su "
+                "encargado anterior. Para cambiarlas, activa 'Permitir reasignación'."
+            )
+        if previous_assignment.get("already_assigned"):
+            st.caption(
+                f"{previous_assignment['already_assigned']} publicaciones ya estaban "
+                "asignadas al encargado indicado."
+            )
+        if previous_assignment.get("not_found_skus"):
+            st.warning(
+                "Sin tareas pendientes disponibles para estos SKU: "
+                + ", ".join(map(str, previous_assignment["not_found_skus"][:15]))
             )
 
     try:
         counts = api_get_dashboard_counts()
-    except Exception as e:
-        st.error(f"No se pudieron cargar los indicadores: {e}")
-        st.stop()
-
-    show_kpi_row_from_counts(counts)
-
-    st.subheader("Filtros")
-    with st.form("admin_filters_form"):
-        f1, f2, f3 = st.columns([2, 2, 2])
-        with f1:
-            texto = st.text_input("Buscar SKU / MLC / título")
-        with f2:
-            estados_disponibles = counts.get("estados_disponibles", [])
-            estados_sel = st.multiselect("Estado", estados_disponibles, default=estados_disponibles)
-        with f3:
-            operador_filter = st.text_input("Operador asignado")
-        filtros_submit = st.form_submit_button("Aplicar filtros", use_container_width=True)
-
-    admin_filter_state = st.session_state.setdefault(
-        "admin_filters_state",
-        {"texto": "", "estados_sel": counts.get("estados_disponibles", []), "operador_filter": ""},
-    )
-    if filtros_submit:
-        admin_filter_state["texto"] = texto.strip()
-        admin_filter_state["estados_sel"] = estados_sel
-        admin_filter_state["operador_filter"] = operador_filter.strip()
-
-    try:
-        df_filtrado_pub, df_filtrado_sku = refresh_admin_queues(
-            query=admin_filter_state["texto"],
-            estados=admin_filter_state["estados_sel"],
-            operador=admin_filter_state["operador_filter"],
-        )
-    except Exception as e:
-        st.error(f"No se pudo cargar la bandeja administrativa: {e}")
-        st.stop()
-
-    df_filtrado_pub = safe_df(df_filtrado_pub)
-    df_filtrado_sku = safe_df(df_filtrado_sku)
-
-    if "ventas" not in df_filtrado_sku.columns:
-        df_filtrado_sku["ventas"] = df_filtrado_sku.get("ventas_total", "")
-
-    if df_filtrado_sku.empty:
-        st.info("Los filtros generales no tienen resultados. La asignación de tareas sigue disponible abajo.")
-
-    st.caption(f"Resultados encontrados: {len(df_filtrado_sku)} SKUs | {len(df_filtrado_pub)} publicaciones")
-
-    st.info(
-        "Las tareas existentes mantienen su asignación original, prioridad y fecha en Google Sheets. "
-        "El encargado puede medirlas sin fotografías ni autorización de supervisor. "
-        "Los SKU nuevos también se pueden medir sin asignación previa."
-    )
-    with st.expander("Consultar asignaciones actuales (solo lectura)"):
-        try:
-            asignaciones = safe_df(api_get_admin_queue(
-                query="", estados=["pendiente_medicion", "requiere_nueva_evidencia"],
-                operador="", limit=1000000,
-            ))
-            if not asignaciones.empty and "operador_asignado" in asignaciones.columns:
-                asignaciones = asignaciones.loc[
-                    asignaciones["operador_asignado"].fillna("").astype(str).str.strip().ne("")
-                ]
-            cols_asignacion = [
-                "sku", "mlc", "titulo", "operador_asignado", "fecha_asignacion",
-                "prioridad", "estado_actual"
-            ]
-            cols_asignacion = [c for c in cols_asignacion if c in asignaciones.columns]
-            st.caption(f"Publicaciones pendientes con asignación conservada: {len(asignaciones)}")
-            if not asignaciones.empty:
-                st.dataframe(asignaciones[cols_asignacion], use_container_width=True, hide_index=True)
-                st.download_button(
-                    "Exportar asignaciones actuales (.xlsx)",
-                    data=to_excel_bytes(asignaciones[cols_asignacion]),
-                    file_name="Aurora_Asignaciones_Vigentes.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-        except Exception as e:
-            st.warning(f"No fue posible consultar las asignaciones: {e}")
-    st.subheader("Asignar y reasignar tareas por SKU")
-    st.caption(
-        "Busca en todas las publicaciones de Sheets, incluso las ya asignadas o medidas. "
-        "La búsqueda no altera registros: solo las tareas pendientes podrán asignarse. "
-        "Las tareas anteriores, prioridades e historial se mantienen."
-    )
-    with st.form("admin_search_assignment_form_v22"):
-        buscar_asignacion = st.text_input(
-            "Buscar SKU / MLC / nombre del producto",
-            value=st.session_state.get("buscar_asignacion_aplicada_v22", ""),
-            placeholder="Ej.: SKU123 o MLC123...",
-            key="buscar_asignacion_campo_v22",
-        )
-        aplicar_busqueda_asignacion = st.form_submit_button(
-            "Buscar SKU", use_container_width=True
-        )
-    if aplicar_busqueda_asignacion:
-        st.session_state["buscar_asignacion_aplicada_v22"] = buscar_asignacion.strip()
-        # Reinicia selección cuando cambia la búsqueda; evita asignaciones no intencionadas.
-        st.session_state.pop("editor_asignacion_v22", None)
-
-    consulta_asignacion = st.session_state.get("buscar_asignacion_aplicada_v22", "")
-    permitir_reasignacion = st.checkbox(
-        "Permitir reasignación de las tareas pendientes que ya tienen encargado",
-        value=False,
-        key="permitir_reasignacion_v22",
-    )
-
-    busqueda_error = False
-    try:
-        with st.spinner("Buscando publicaciones en Google Sheets..."):
-            resultado_busqueda = api_search_assignment_candidates(
-                query=consulta_asignacion, limit=300
-            )
-        encontrados = safe_df(pd.DataFrame(resultado_busqueda.get("items", [])))
-        total_coincidencias = int(resultado_busqueda.get("total_matches", 0))
-        total_publicaciones_base = int(resultado_busqueda.get("total_publicaciones", 0))
-        st.caption(
-            f"Coincidencias: {total_coincidencias} SKU | "
-            f"Mostrando: {len(encontrados)} | "
-            f"Publicaciones con SKU en la base: {total_publicaciones_base}."
-        )
-        if total_coincidencias > len(encontrados):
-            st.info("Hay más resultados. Escribe el SKU o MLC para acotar la búsqueda.")
-        if total_publicaciones_base == 0:
-            st.error(
-                "La hoja base_productos_ml está vacía o sus SKU no están registrados. "
-                "Revisa la importación antes de intentar asignar."
-            )
+        show_kpi_row_from_counts(counts)
     except Exception as error:
-        encontrados = pd.DataFrame()
-        busqueda_error = True
-        st.error(
-            "No se pudo consultar el buscador V2.2 en Apps Script. "
-            "Comprueba que el código y la implementación web estén actualizados. "
-            f"Detalle: {error}"
+        st.warning(f"No se pudieron cargar los indicadores: {error}")
+        counts = {}
+
+    panel_seccion = st.radio(
+        "Sección del administrador",
+        ["Asignar tareas", "Consultar y exportar", "Precios resueltos"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="admin_section_v24",
+    )
+
+    if panel_seccion == "Asignar tareas":
+        st.subheader("Asignación de tareas por SKU")
+        st.caption(
+            "Busca y marca los SKU en la tabla, escribe el encargado y guarda la asignación. "
+            "Las tareas existentes no se borran y los SKU medidos no se reabren."
         )
 
-    if encontrados.empty:
-        if consulta_asignacion and not busqueda_error:
-            st.warning(
-                f"No se encontró el SKU, MLC o título «{consulta_asignacion}» "
-                "en base_productos_ml. Prueba con el SKU completo o revisa la importación."
-            )
-    else:
-        encontrados = encontrados.copy()
-        encontrados["sku"] = encontrados["sku"].map(normalize_identifier)
-        for campo in ["pendientes_sin_asignar", "pendientes_con_asignacion", "pendientes_total"]:
-            encontrados[campo] = pd.to_numeric(encontrados[campo], errors="coerce").fillna(0).astype(int)
+        # Filtros y resultados están juntos, como en el panel original.
+        # Se consulta la base completa de SKU: nunca se usan filtros de estado
+        # de la bandeja informativa para decidir si el SKU existe.
+        with st.form("admin_filtro_sencillo_v24"):
+            filtro_epoch = int(st.session_state.get("admin_filter_epoch_v24", 0))
+            buscador_col, vista_col = st.columns([3, 1.2])
+            with buscador_col:
+                buscar_input = st.text_input(
+                    "Buscar SKU, MLC o producto",
+                    value=st.session_state.get("admin_query_v24", ""),
+                    placeholder="Ej.: MLC2111007797, código SKU o parte del nombre",
+                    key=f"admin_input_query_v24_{filtro_epoch}",
+                )
+            with vista_col:
+                modo_vista = st.selectbox(
+                    "Mostrar",
+                    ["Por asignar", "Todas", "Ya asignadas"],
+                    index=["Por asignar", "Todas", "Ya asignadas"].index(
+                        st.session_state.get("admin_view_v24", "Por asignar")
+                    ),
+                    key=f"admin_input_vista_v24_{filtro_epoch}",
+                )
+            aplicar_col, limpiar_col = st.columns([3, 1])
+            with aplicar_col:
+                buscar_submit = st.form_submit_button("Buscar / aplicar filtro", use_container_width=True)
+            with limpiar_col:
+                limpiar_submit = st.form_submit_button("Limpiar", use_container_width=True)
 
-        def _estado_asignable(row: pd.Series) -> str:
-            if int(row["pendientes_sin_asignar"]) > 0:
-                return "Disponible para asignar"
-            if int(row["pendientes_con_asignacion"]) > 0:
-                return "Asignada (se puede reasignar)"
-            return "Ya medida / cerrada (no elegible)"
+        if buscar_submit or limpiar_submit:
+            st.session_state["admin_query_v24"] = "" if limpiar_submit else buscar_input.strip()
+            st.session_state["admin_view_v24"] = "Por asignar" if limpiar_submit else modo_vista
+            st.session_state["admin_assignment_epoch_v24"] = int(st.session_state.get("admin_assignment_epoch_v24", 0)) + 1
+            st.session_state["admin_filter_epoch_v24"] = int(st.session_state.get("admin_filter_epoch_v24", 0)) + 1
+            st.rerun()
 
-        encontrados["situacion"] = encontrados.apply(_estado_asignable, axis=1)
-        columnas_resultados = [
-            "sku", "titulo", "publicaciones_count", "pendientes_sin_asignar",
-            "pendientes_con_asignacion", "operadores_actuales", "estados_presentes", "situacion"
-        ]
-        st.dataframe(
-            encontrados[[c for c in columnas_resultados if c in encontrados.columns]],
-            use_container_width=True, hide_index=True,
+        query = st.session_state.get("admin_query_v24", "")
+        vista = st.session_state.get("admin_view_v24", "Por asignar")
+        permitir_reasignar = st.checkbox(
+            "Permitir cambiar el encargado de tareas que ya están asignadas",
+            key="admin_permitir_reasignar_v24",
+            help="Solo modifica tareas pendientes. Las medidas ya confirmadas y los casos cerrados no cambian.",
         )
+        try:
+            with st.spinner("Consultando los SKU de Google Sheets..."):
+                result, used_fallback = search_assignment_candidates_resilient(
+                    query=query, limit=500 if query else 300
+                )
+            table = safe_df(pd.DataFrame(result.get("items", [])))
+            matches = int(result.get("total_matches", 0))
+            publications_in_sheet = int(result.get("total_publicaciones", 0))
+            if used_fallback:
+                st.warning(
+                    "Se utilizó la consulta alternativa. Si la búsqueda tarda demasiado, "
+                    "verifica que Apps Script tenga la versión V2.2 o posterior."
+                )
+            if publications_in_sheet == 0:
+                st.error(
+                    "No hay publicaciones con SKU en base_productos_ml, o la base no pudo consultarse. "
+                    "Verifica la importación antes de asignar."
+                )
 
-        # Los resultados visibles nunca se ocultan por el estado o responsable.
-        # El formulario solo permite seleccionar SKU que tienen publicaciones pendientes.
-        mask_elegible = encontrados["pendientes_sin_asignar"].gt(0)
-        if permitir_reasignacion:
-            mask_elegible = mask_elegible | encontrados["pendientes_con_asignacion"].gt(0)
-        asignables = encontrados.loc[mask_elegible].copy()
-        if asignables.empty:
-            if encontrados["pendientes_con_asignacion"].gt(0).any() and not permitir_reasignacion:
-                st.info(
-                    "El SKU existe, pero ya tiene encargado. Marca «Permitir reasignación» "
-                    "para seleccionarlo y cambiar su responsable."
+            if not table.empty:
+                table["sku"] = table["sku"].map(normalize_identifier)
+                for field in ["pendientes_sin_asignar", "pendientes_con_asignacion", "publicaciones_count"]:
+                    table[field] = pd.to_numeric(table[field], errors="coerce").fillna(0).astype(int)
+                table["operadores_actuales"] = table.get("operadores_actuales", pd.Series(dtype=str)).fillna("")
+                table["titulo"] = table.get("titulo", pd.Series(dtype=str)).fillna("")
+                table["situacion"] = table.apply(
+                    lambda row: (
+                        f"{row['pendientes_sin_asignar']} sin asignar / "
+                        f"{row['pendientes_con_asignacion']} asignadas"
+                        if (row["pendientes_sin_asignar"] or row["pendientes_con_asignacion"])
+                        else "Medido o cerrado"
+                    ), axis=1,
+                )
+                # Con una búsqueda explícita se muestran coincidencias de TODOS los
+                # estados, aunque el filtro visual esté en 'Por asignar'.
+                if not query:
+                    if vista == "Por asignar":
+                        table = table.loc[table["pendientes_sin_asignar"].gt(0)]
+                    elif vista == "Ya asignadas":
+                        table = table.loc[table["pendientes_con_asignacion"].gt(0)]
+
+            if query:
+                st.caption(
+                    f"Coincidencias para '{query}': {matches} SKU. "
+                    f"Se recibieron {len(result.get('items', []))} registros para esta consulta."
                 )
             else:
-                st.info(
-                    "El SKU existe, pero sus publicaciones ya están medidas o cerradas. "
-                    "No se reabren automáticamente para evitar perder el estado anterior."
+                st.caption(
+                    f"Vista: {vista} · {len(table)} SKU visibles. "
+                    "Busca por SKU o MLC para ver productos que no aparecen en esta primera página."
                 )
+            if matches > len(result.get("items", [])):
+                st.info("Hay más SKU en la base. Usa la búsqueda para acotar los resultados.")
+
+            if table.empty:
+                if query:
+                    st.warning(
+                        "No hay resultados para esta búsqueda. Si es un MLC existente, "
+                        "comprueba que esté registrado en la hoja base_productos_ml."
+                    )
+                else:
+                    st.info("No hay SKU para esta vista. Cambia 'Mostrar' a Todas o busca un producto.")
+            else:
+                puede_asignar = table["pendientes_sin_asignar"].gt(0)
+                if permitir_reasignar:
+                    puede_asignar = puede_asignar | table["pendientes_con_asignacion"].gt(0)
+                elegibles = table.loc[puede_asignar].copy()
+                solo_consulta = table.loc[~puede_asignar].copy()
+                if not elegibles.empty:
+                    # La misma tabla de selección por checkbox de la primera versión.
+                    display_names = {
+                        "sku": "SKU", "titulo": "Producto", "publicaciones_count": "Publicaciones",
+                        "pendientes_sin_asignar": "Sin asignar",
+                        "pendientes_con_asignacion": "Ya asignadas",
+                        "operadores_actuales": "Encargado actual", "situacion": "Situación",
+                    }
+                    with st.form("admin_asignacion_sencilla_v24"):
+                        operador_destino = st.text_input(
+                            "Asignar a encargado",
+                            placeholder="Escribe su nombre o código, igual que en la versión original",
+                            key="admin_destino_v24",
+                        )
+                        vista_editor = elegibles[list(display_names)].rename(columns=display_names)
+                        vista_editor.insert(0, "Seleccionar", False)
+                        selected_editor = st.data_editor(
+                            vista_editor,
+                            use_container_width=True,
+                            hide_index=True,
+                            disabled=[col for col in vista_editor if col != "Seleccionar"],
+                            column_config={
+                                "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False)
+                            },
+                            key=(
+                                f"admin_editor_sencillo_v24_"
+                                f"{int(st.session_state.get('admin_assignment_epoch_v24', 0))}_"
+                                f"{int(permitir_reasignar)}"
+                            ),
+                            height=min(600, 92 + 35 * len(vista_editor)),
+                        )
+                        st.caption(
+                            f"{len(elegibles)} SKU disponibles para seleccionar. "
+                            "Puedes marcar varios antes de guardar."
+                        )
+                        assign_submit = st.form_submit_button(
+                            "Asignar SKU seleccionados", type="primary", use_container_width=True
+                        )
+                    if assign_submit:
+                        seleccionados = selected_editor.loc[
+                            selected_editor["Seleccionar"].fillna(False).astype(bool)
+                        ]
+                        skus = list(dict.fromkeys(
+                            normalize_identifier(v) for v in seleccionados["SKU"].tolist()
+                        ))
+                        if not operador_destino.strip():
+                            st.warning("Primero escribe el encargado al que asignarás las tareas.")
+                        elif not skus:
+                            st.warning("Marca uno o más SKU en la columna Seleccionar.")
+                        elif len(skus) > 300:
+                            st.error("Selecciona un máximo de 300 SKU por operación.")
+                        else:
+                            signature = (tuple(skus), operador_destino.strip(), bool(permitir_reasignar))
+                            pending_request = st.session_state.get("solicitud_asignacion_v22")
+                            if not isinstance(pending_request, dict) or pending_request.get("signature") != signature:
+                                pending_request = {
+                                    "signature": signature,
+                                    "request_id": str(uuid.uuid4()),
+                                }
+                                st.session_state["solicitud_asignacion_v22"] = pending_request
+                            try:
+                                with st.spinner("Guardando en Google Sheets..."):
+                                    confirmation = api_assign_tasks_grouped_by_sku(
+                                        [{"sku": sku} for sku in skus],
+                                        operador_destino.strip(), usuario_actual,
+                                        permitir_reasignar=permitir_reasignar,
+                                        request_id=pending_request["request_id"],
+                                    )
+                                st.session_state.pop("solicitud_asignacion_v22", None)
+                                st.session_state["ultimo_resultado_asignacion"] = confirmation
+                                st.session_state["admin_assignment_epoch_v24"] = int(st.session_state.get("admin_assignment_epoch_v24", 0)) + 1
+                                st.session_state["admin_ver_asignadas_v24"] = False
+                                clear_caches(include_session_queues=True)
+                                st.rerun()
+                            except Exception as error:
+                                st.error(
+                                    "No se confirmó la asignación en Google Sheets. "
+                                    "Puedes reintentar sin generar una segunda solicitud. "
+                                    f"Detalle: {error}"
+                                )
+
+                if not solo_consulta.empty:
+                    if solo_consulta["pendientes_con_asignacion"].gt(0).any() and not permitir_reasignar:
+                        st.info(
+                            "Algunos SKU ya tienen encargado. Activa 'Permitir cambiar el encargado' "
+                            "si necesitas reasignarlos; no se cambian automáticamente."
+                        )
+                    with st.expander(f"Ver {len(solo_consulta)} SKU encontrados que no puedes asignar ahora"):
+                        ver_columnas = [
+                            "sku", "titulo", "publicaciones_count", "operadores_actuales", "situacion"
+                        ]
+                        st.dataframe(
+                            solo_consulta[ver_columnas].rename(columns={
+                                "sku": "SKU", "titulo": "Producto",
+                                "publicaciones_count": "Publicaciones",
+                                "operadores_actuales": "Encargado", "situacion": "Situación",
+                            }),
+                            use_container_width=True, hide_index=True,
+                        )
+
+        except Exception as error:
+            st.error(
+                "No se pudieron cargar los SKU desde Google Sheets. "
+                "Comprueba la conexión y la implementación actual de Apps Script. "
+                f"Detalle técnico: {error}"
+            )
+
+        with st.expander("Ver o descargar las tareas ya asignadas"):
+            if st.button("Cargar lista de asignaciones", key="admin_cargar_asignadas_v24"):
+                st.session_state["admin_ver_asignadas_v24"] = True
+            if st.session_state.get("admin_ver_asignadas_v24", False):
+                try:
+                  current_assignments = safe_df(api_get_admin_queue(
+                      query="", estados=["pendiente_medicion", "requiere_nueva_evidencia"],
+                      operador="", limit=1000000,
+                  ))
+                  if not current_assignments.empty and "operador_asignado" in current_assignments.columns:
+                      current_assignments = current_assignments.loc[
+                          current_assignments["operador_asignado"].fillna("").astype(str).str.strip().ne("")
+                      ]
+                  assigned_cols = [
+                      c for c in ["sku", "mlc", "titulo", "operador_asignado",
+                                "fecha_asignacion", "prioridad", "estado_actual"]
+                      if c in current_assignments.columns
+                  ]
+                  st.caption(f"Publicaciones pendientes con encargado: {len(current_assignments)}")
+                  if not current_assignments.empty:
+                      st.dataframe(
+                          current_assignments[assigned_cols], use_container_width=True, hide_index=True
+                      )
+                      st.download_button(
+                          "Descargar asignaciones (.xlsx)",
+                          data=to_excel_bytes(current_assignments[assigned_cols]),
+                          file_name="Aurora_Asignaciones_Vigentes.xlsx",
+                          mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                          key="admin_download_v24",
+                      )
+                except Exception as error:
+                    st.warning(f"No se pudieron consultar las tareas asignadas: {error}")
+
+    elif panel_seccion == "Consultar y exportar":
+        st.subheader("Consultar publicaciones")
+        st.caption("Consulta todos los estados. Estos filtros no cambian las tareas ni las asignaciones.")
+        with st.form("admin_consulta_v24"):
+            f1, f2, f3 = st.columns([2, 2, 1.5])
+            with f1:
+                consulta = st.text_input("SKU / MLC / producto", key="admin_consulta_texto_v24")
+            with f2:
+                estados = st.multiselect(
+                    "Estados (vacío = todos)", counts.get("estados_disponibles", []),
+                    key="admin_consulta_estados_v24",
+                )
+            with f3:
+                operador = st.text_input("Encargado", key="admin_consulta_operador_v24")
+            consulta_submit = st.form_submit_button("Consultar", use_container_width=True)
+        if consulta_submit:
+            st.session_state["admin_consulta_aplicada_v24"] = (
+                consulta.strip(), estados, operador.strip()
+            )
+        if "admin_consulta_aplicada_v24" in st.session_state:
+            consulta_aplicada, estados_aplicados, operador_aplicado = st.session_state["admin_consulta_aplicada_v24"]
+            try:
+                df_publicaciones, df_sku = refresh_admin_queues(
+                    query=consulta_aplicada,
+                    estados=estados_aplicados,
+                    operador=operador_aplicado,
+                )
+                df_publicaciones = safe_df(df_publicaciones)
+                df_sku = safe_df(df_sku)
+                st.caption(f"Resultados: {len(df_sku)} SKU | {len(df_publicaciones)} publicaciones")
+                if df_publicaciones.empty:
+                    st.info("No hay publicaciones para esta consulta. Cambia los filtros.")
+                else:
+                    mostrar = [
+                        c for c in ["sku", "mlc", "titulo", "estado_actual", "operador_asignado",
+                                    "fecha_asignacion", "prioridad", "alto_ml_cm", "ancho_ml_cm",
+                                    "profundidad_ml_cm", "peso_ml_kg", "alto_real_cm", "ancho_real_cm",
+                                    "profundidad_real_cm", "peso_real_kg"]
+                        if c in df_publicaciones.columns
+                    ]
+                    st.dataframe(df_publicaciones[mostrar], use_container_width=True, hide_index=True)
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        st.download_button(
+                            "Descargar publicaciones (.xlsx)",
+                            data=to_excel_bytes(df_publicaciones),
+                            file_name="Aurora_Consulta_Publicaciones.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key="admin_consulta_download_v24",
+                        )
+                    with c2:
+                        st.download_button(
+                            "Descargar comparativo de medidas (.xlsx)",
+                            data=build_comparativas_excel_bytes(df_publicaciones),
+                            file_name="reporte_comparativas_medidas.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key="admin_comparativas_download_v24",
+                        )
+            except Exception as error:
+                st.error(f"No se pudieron consultar las publicaciones: {error}")
         else:
-            st.markdown("**Selecciona los SKU pendientes que deseas asignar**")
-            columnas_asignacion = [
-                "sku", "titulo", "publicaciones_count", "pendientes_sin_asignar",
-                "pendientes_con_asignacion", "operadores_actuales", "situacion"
-            ]
-            columnas_asignacion = [c for c in columnas_asignacion if c in asignables.columns]
-            with st.form("admin_assign_form_v22", clear_on_submit=False):
-                operador_destino = st.text_input(
-                    "Encargado que realizará la medición",
-                    placeholder="Nombre o código del encargado",
-                    key="operador_destino_asignacion_v22",
+            st.info("Escribe un criterio o deja los filtros en blanco y pulsa Consultar.")
+
+        legacy_count = int(counts.get("medido_pendiente_validacion", 0))
+        if legacy_count:
+            with st.expander(f"Mediciones antiguas por confirmar ({legacy_count})"):
+                st.warning(
+                    "Confirma únicamente las mediciones antiguas completas, sin borrar "
+                    "responsables, fechas ni el historial."
                 )
-                editor_asignacion = st.data_editor(
-                    asignables[columnas_asignacion].assign(seleccionar=False)[["seleccionar"] + columnas_asignacion],
+                if st.button("Confirmar mediciones históricas", key="migrate_legacy_button_v24"):
+                    try:
+                        migration = api_migrate_legacy_measurements()
+                        st.info(
+                            "Migración enviada a la cola de sincronización: "
+                            f"{str(migration.get('job_id', ''))[:8]}."
+                        )
+                    except Exception as error:
+                        st.error(f"No se pudo enviar la migración: {error}")
+
+    elif panel_seccion == "Precios resueltos":
+        st.subheader("Precios resueltos")
+        df_resueltos = safe_df(
+            api_get_admin_queue(
+                query="",
+                estados=["resuelto"],
+                operador="",
+                limit=1000000,
+            )
+        )
+
+        pending_price_keys = active_pending_entities("price_update")
+        if pending_price_keys and not df_resueltos.empty:
+            composite = df_resueltos.apply(
+                lambda row: f"{normalize_identifier(row.get('sku', ''))}::{normalize_identifier(row.get('mlc', ''))}",
+                axis=1,
+            )
+            df_resueltos = df_resueltos.loc[~composite.isin(pending_price_keys)].reset_index(drop=True)
+
+        if df_resueltos.empty:
+            st.info("No hay casos resueltos pendientes de marcar como precio_actualizado")
+        else:
+            cols_precio = [c for c in ["sku", "mlc", "titulo", "ventas", "estado_actual", "fecha_resolucion"] if c in df_resueltos.columns]
+            with st.form("admin_precio_actualizado_form"):
+                precio_editor = st.data_editor(
+                    df_resueltos[cols_precio].assign(seleccionar=False),
                     use_container_width=True,
                     hide_index=True,
-                    column_config={
-                        "seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False)
-                    },
-                    disabled=columnas_asignacion,
-                    key="editor_asignacion_v22",
+                    column_config={"seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False)},
+                    disabled=cols_precio,
+                    key="admin_editor_precio_actualizado",
                 )
-                guardar_asignacion = st.form_submit_button(
-                    "Guardar asignación de SKU seleccionados", use_container_width=True
-                )
-            if guardar_asignacion:
-                seleccionados = editor_asignacion.loc[
-                    editor_asignacion["seleccionar"] == True  # noqa: E712
-                ].copy()
-                if not operador_destino.strip():
-                    st.warning("Ingresa el nombre o código del encargado.")
-                elif seleccionados.empty:
-                    st.warning("Marca al menos un SKU en la columna «Seleccionar».")
+                marcar_precio_btn = st.form_submit_button("Marcar seleccionados como precio_actualizado", use_container_width=True)
+
+            if marcar_precio_btn:
+                seleccionados_precio = precio_editor[precio_editor["seleccionar"] == True]  # noqa: E712
+                if seleccionados_precio.empty:
+                    st.warning("No seleccionaste casos resueltos")
                 else:
-                    sku_list = list(dict.fromkeys(
-                        normalize_identifier(sku) for sku in seleccionados["sku"].tolist()
-                    ))
-                    if len(sku_list) > 300:
-                        st.error("Puedes asignar un máximo de 300 SKU por operación.")
-                    else:
-                        signature = (
-                            tuple(sku_list), operador_destino.strip(), bool(permitir_reasignacion)
-                        )
-                        pending_request = st.session_state.get("solicitud_asignacion_v22")
-                        if not isinstance(pending_request, dict) or pending_request.get("signature") != signature:
-                            pending_request = {
-                                "signature": signature,
-                                "request_id": str(uuid.uuid4()),
-                            }
-                            st.session_state["solicitud_asignacion_v22"] = pending_request
-                        try:
-                            with st.spinner("Guardando asignaciones en Google Sheets..."):
-                                resultado = api_assign_tasks_grouped_by_sku(
-                                    [{"sku": sku} for sku in sku_list],
-                                    operador_destino,
-                                    usuario_actual,
-                                    permitir_reasignar=permitir_reasignacion,
-                                    request_id=pending_request["request_id"],
-                                )
-                            st.session_state.pop("solicitud_asignacion_v22", None)
-                            st.session_state["ultimo_resultado_asignacion"] = resultado
-                            clear_caches(include_session_queues=True)
-                            st.rerun()
-                        except Exception as error:
-                            st.error(
-                                "La asignación NO pudo confirmarse en Google Sheets. "
-                                "Puedes volver a pulsar Guardar para reintentar sin duplicar la solicitud. "
-                                f"Detalle: {error}"
+                    items_precio = [
+                        {
+                            "sku": normalize_identifier(row_precio.get("sku", "")),
+                            "mlc": normalize_identifier(row_precio.get("mlc", "")),
+                        }
+                        for _, row_precio in seleccionados_precio.iterrows()
+                    ]
+                    try:
+                        result_precio = api_bulk_update_status(items_precio, "precio_actualizado", usuario_actual)
+                        for item_precio in items_precio:
+                            remember_pending(
+                                "price_update",
+                                f"{item_precio['sku']}::{item_precio['mlc']}",
+                                str(result_precio.get("job_id", "")),
                             )
-
-    legacy_count = int(counts.get("medido_pendiente_validacion", 0))
-    if legacy_count:
-        with st.expander(f"Migrar {legacy_count} publicaciones antiguas pendientes de supervisor"):
-            st.warning("Esta acción confirma únicamente las mediciones antiguas con valores reales completos y conserva su historial.")
-            if st.button("Migrar mediciones históricas", key="migrate_legacy_button"):
-                result = api_migrate_legacy_measurements()
-                st.info(f"Migración puesta en cola: {result.get('job_id', '')[:8]}. Recarga desde Sheets para consultar el resultado.")
-
-    st.subheader("Precios resueltos")
-    df_resueltos = safe_df(
-        api_get_admin_queue(
-            query="",
-            estados=["resuelto"],
-            operador="",
-            limit=1000000,
-        )
-    )
-
-    pending_price_keys = active_pending_entities("price_update")
-    if pending_price_keys and not df_resueltos.empty:
-        composite = df_resueltos.apply(
-            lambda row: f"{normalize_identifier(row.get('sku', ''))}::{normalize_identifier(row.get('mlc', ''))}",
-            axis=1,
-        )
-        df_resueltos = df_resueltos.loc[~composite.isin(pending_price_keys)].reset_index(drop=True)
-
-    if df_resueltos.empty:
-        st.info("No hay casos resueltos pendientes de marcar como precio_actualizado")
-    else:
-        cols_precio = [c for c in ["sku", "mlc", "titulo", "ventas", "estado_actual", "fecha_resolucion"] if c in df_resueltos.columns]
-        with st.form("admin_precio_actualizado_form"):
-            precio_editor = st.data_editor(
-                df_resueltos[cols_precio].assign(seleccionar=False),
-                use_container_width=True,
-                hide_index=True,
-                column_config={"seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False)},
-                disabled=cols_precio,
-                key="admin_editor_precio_actualizado",
-            )
-            marcar_precio_btn = st.form_submit_button("Marcar seleccionados como precio_actualizado", use_container_width=True)
-
-        if marcar_precio_btn:
-            seleccionados_precio = precio_editor[precio_editor["seleccionar"] == True]  # noqa: E712
-            if seleccionados_precio.empty:
-                st.warning("No seleccionaste casos resueltos")
-            else:
-                items_precio = [
-                    {
-                        "sku": normalize_identifier(row_precio.get("sku", "")),
-                        "mlc": normalize_identifier(row_precio.get("mlc", "")),
-                    }
-                    for _, row_precio in seleccionados_precio.iterrows()
-                ]
-                try:
-                    result_precio = api_bulk_update_status(items_precio, "precio_actualizado", usuario_actual)
-                    for item_precio in items_precio:
-                        remember_pending(
-                            "price_update",
-                            f"{item_precio['sku']}::{item_precio['mlc']}",
-                            str(result_precio.get("job_id", "")),
+                        actualizados = int(result_precio.get("updated", 0))
+                        st.success(
+                            f"Se enviaron {actualizados} cambios de precio a segundo plano. "
+                            f"Trabajo: {str(result_precio.get('job_id', ''))[:8]}"
                         )
-                    actualizados = int(result_precio.get("updated", 0))
-                    st.success(
-                        f"Se enviaron {actualizados} cambios de precio a segundo plano. "
-                        f"Trabajo: {str(result_precio.get('job_id', ''))[:8]}"
-                    )
-                    st.session_state["ultimo_aviso_operacion"] = (
-                        f"{actualizados} cambios de precio enviados a la cola, aún no confirmados. "
-                        f"Trabajo: {str(result_precio.get('job_id', ''))[:8]}"
-                    )
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"No se pudo marcar precio_actualizado: {e}")
-
-    st.subheader("Reporte comparativo")
-    comparativas_bytes = build_comparativas_excel_bytes(df_filtrado_pub if not df_filtrado_pub.empty else df_filtrado_sku)
-    st.download_button(
-        "Descargar Excel comparativas",
-        data=comparativas_bytes,
-        file_name="reporte_comparativas_medidas.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=False,
-        key="download_comparativas_admin",
-    )
+                        st.session_state["ultimo_aviso_operacion"] = (
+                            f"{actualizados} cambios de precio enviados a la cola, aún no confirmados. "
+                            f"Trabajo: {str(result_precio.get('job_id', ''))[:8]}"
+                        )
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"No se pudo marcar precio_actualizado: {e}")
 
 
 
