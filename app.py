@@ -219,18 +219,34 @@ def api_get_active_operators() -> pd.DataFrame:
     return pd.DataFrame(data.get("data", []))
 
 
-def api_assign_tasks_grouped_by_sku(items: List[Dict[str, str]], operador: str, usuario: str) -> Dict[str, Any]:
-    result = enqueue_api_action(
-        "assign_tasks_grouped_by_sku",
+def api_assign_tasks_grouped_by_sku(
+    items: List[Dict[str, str]],
+    operador: str,
+    usuario: str,
+    *,
+    permitir_reasignar: bool = False,
+    request_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Guarda la asignación y devuelve la confirmación REAL de Google Sheets.
+
+    A diferencia de la versión anterior, no equipara 'encolado' con 'guardado'.
+    El request_id es estable en un reintento desde el mismo formulario.
+    """
+    if not items:
+        raise ValueError("Debes seleccionar al menos un SKU")
+    if not str(operador).strip():
+        raise ValueError("Debes indicar el operador")
+    return api_post(
         {
+            "action": "assign_tasks_grouped_by_sku",
             "items": items,
-            "operador": operador,
+            "operador": str(operador).strip(),
             "usuario": usuario,
+            "allow_reassignment": bool(permitir_reasignar),
+            "request_id": request_id or str(uuid.uuid4()),
         },
-        entity_key=f"assign:{operador}",
+        timeout=180,
     )
-    result["assigned"] = len(items)
-    return result
 
 def api_save_measurement_by_sku(
     sku: str,
@@ -1172,6 +1188,19 @@ with st.sidebar:
                 retried = SYNC_QUEUE.retry_failed()
                 st.success(f"Reintentos activados: {retried}")
                 st.rerun()
+    if st.button("Comprobar conexión con Apps Script", use_container_width=True):
+        try:
+            diagnostico = api_post({"action": "get_api_version"}, timeout=30)
+            if diagnostico.get("asignaciones") and diagnostico.get("medicion_sin_fotos"):
+                st.success(f"Conexión correcta · Apps Script {diagnostico.get('version', '')}")
+            else:
+                st.warning("El Apps Script publicado no confirma las funciones de la V2.1.")
+        except Exception as error:
+            st.error(
+                "No se pudo verificar la versión de Apps Script. "
+                "Comprueba que publicaste una nueva versión de la implementación actual. "
+                f"Detalle: {error}"
+            )
     if st.button("Recargar desde Sheets", use_container_width=True):
         clear_caches(include_session_queues=True)
         st.rerun()
@@ -1191,12 +1220,40 @@ else:
 
 modo = st.sidebar.radio("Módulo", opciones_modulo)
 
+# Preserva avisos luego de st.rerun(), que de otro modo los hace desaparecer.
+aviso_operacion = st.session_state.pop("ultimo_aviso_operacion", None)
+if aviso_operacion:
+    st.info(str(aviso_operacion))
+
 
 # =========================================================
 # ADMINISTRADOR
 # =========================================================
 if modo == "Administrador":
     st.title("Panel Administrador")
+    ultimo_resultado_asignacion = st.session_state.pop("ultimo_resultado_asignacion", None)
+    if isinstance(ultimo_resultado_asignacion, dict):
+        st.success(
+            f"Asignación guardada en Google Sheets: "
+            f"{ultimo_resultado_asignacion.get('skus_assigned', 0)} SKU(s), "
+            f"{ultimo_resultado_asignacion.get('assigned', 0)} publicación(es) actualizada(s)."
+        )
+        if ultimo_resultado_asignacion.get("skipped_existing"):
+            st.info(
+                f"{ultimo_resultado_asignacion['skipped_existing']} publicación(es) "
+                "ya estaban asignadas a otra persona y se conservaron. "
+                "Activa 'Permitir reasignación' para cambiarlas."
+            )
+        if ultimo_resultado_asignacion.get("already_assigned"):
+            st.caption(
+                f"{ultimo_resultado_asignacion['already_assigned']} publicación(es) ya tenían "
+                "el responsable solicitado; no se modificaron."
+            )
+        if ultimo_resultado_asignacion.get("not_found_skus"):
+            st.warning(
+                "SKU sin coincidencias pendientes: " +
+                ", ".join(ultimo_resultado_asignacion["not_found_skus"][:20])
+            )
 
     try:
         counts = api_get_dashboard_counts()
@@ -1244,8 +1301,7 @@ if modo == "Administrador":
         df_filtrado_sku["ventas"] = df_filtrado_sku.get("ventas_total", "")
 
     if df_filtrado_sku.empty:
-        st.info("No hay SKUs para los filtros seleccionados")
-        st.stop()
+        st.info("Los filtros generales no tienen resultados. La asignación de tareas sigue disponible abajo.")
 
     st.caption(f"Resultados encontrados: {len(df_filtrado_sku)} SKUs | {len(df_filtrado_pub)} publicaciones")
 
@@ -1280,6 +1336,131 @@ if modo == "Administrador":
                 )
         except Exception as e:
             st.warning(f"No fue posible consultar las asignaciones: {e}")
+    st.subheader("Asignar y reasignar tareas por SKU")
+    st.caption(
+        "Solo afecta publicaciones pendientes de medir. Las asignaciones existentes "
+        "no cambian salvo que autorices expresamente su reasignación. "
+        "Una asignación no elimina la prioridad ni las fechas de medición previas."
+    )
+    col_busqueda_asig, col_reasignacion = st.columns([3, 2])
+    with col_busqueda_asig:
+        buscar_asignacion = st.text_input(
+            "Buscar tareas para asignar", placeholder="SKU, MLC o nombre", key="buscar_asignacion_v21"
+        )
+    with col_reasignacion:
+        permitir_reasignacion = st.checkbox(
+            "Permitir reasignación de tareas existentes",
+            value=False,
+            key="permitir_reasignacion_v21",
+        )
+    try:
+        asignables = safe_df(api_get_admin_queue_grouped_by_sku(
+            query=buscar_asignacion.strip(),
+            estados=["", "pendiente_medicion", "requiere_nueva_evidencia"],
+            operador="",
+        ))
+    except Exception as error:
+        st.error(f"No se pudo cargar la lista para asignar: {error}")
+        asignables = pd.DataFrame()
+
+    if not asignables.empty:
+        asignables = asignables.copy()
+        asignables["sku"] = asignables["sku"].map(normalize_identifier)
+        asignables["operador_asignado"] = asignables.get(
+            "operador_asignado", pd.Series("", index=asignables.index)
+        ).fillna("").astype(str)
+        if not permitir_reasignacion:
+            asignables = asignables.loc[
+                asignables["operador_asignado"].str.strip().eq("")
+            ].copy()
+        asignables = asignables.loc[asignables["sku"].str.len() > 0]
+
+    st.caption(f"SKU elegibles visibles: {len(asignables)}")
+    if asignables.empty:
+        st.info(
+            "No hay tareas sin asignar con esta búsqueda. "
+            "Puedes activar 'Permitir reasignación' si necesitas mover tareas existentes."
+        )
+    else:
+        max_rows_asignacion = 800
+        if len(asignables) > max_rows_asignacion:
+            st.warning(
+                f"Mostrando los primeros {max_rows_asignacion} SKU. "
+                "Usa el buscador para encontrar los demás."
+            )
+        asignables = asignables.head(max_rows_asignacion)
+        columnas_asignacion = [
+            col for col in [
+                "sku", "titulo", "publicaciones_count", "estado_actual",
+                "operador_asignado", "prioridad"
+            ] if col in asignables.columns
+        ]
+        with st.form("admin_assign_form_v21", clear_on_submit=False):
+            operador_destino = st.text_input(
+                "Responsable de las tareas",
+                placeholder="Nombre o código del encargado",
+                key="operador_destino_asignacion_v21",
+            )
+            editor_asignacion = st.data_editor(
+                asignables[columnas_asignacion].assign(seleccionar=False),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False)
+                },
+                disabled=columnas_asignacion,
+                key="editor_asignacion_v21",
+            )
+            guardar_asignacion = st.form_submit_button(
+                "Guardar asignación de SKU seleccionados", use_container_width=True
+            )
+
+        if guardar_asignacion:
+            seleccionados = editor_asignacion.loc[
+                editor_asignacion["seleccionar"] == True  # noqa: E712
+            ].copy()
+            if not operador_destino.strip():
+                st.warning("Ingresa el nombre o código del encargado.")
+            elif seleccionados.empty:
+                st.warning("Selecciona al menos un SKU en la columna 'Seleccionar'.")
+            else:
+                sku_list = list(dict.fromkeys(
+                    normalize_identifier(sku) for sku in seleccionados["sku"].tolist()
+                ))
+                if len(sku_list) > 300:
+                    st.error("Puedes asignar un máximo de 300 SKU por operación.")
+                else:
+                    signature = (
+                        tuple(sku_list), operador_destino.strip(), bool(permitir_reasignacion)
+                    )
+                    pending_request = st.session_state.get("solicitud_asignacion_v21")
+                    if not isinstance(pending_request, dict) or pending_request.get("signature") != signature:
+                        pending_request = {
+                            "signature": signature,
+                            "request_id": str(uuid.uuid4()),
+                        }
+                        st.session_state["solicitud_asignacion_v21"] = pending_request
+                    try:
+                        with st.spinner("Guardando asignación en Google Sheets..."):
+                            resultado = api_assign_tasks_grouped_by_sku(
+                                [{"sku": sku} for sku in sku_list],
+                                operador_destino,
+                                usuario_actual,
+                                permitir_reasignar=permitir_reasignacion,
+                                request_id=pending_request["request_id"],
+                            )
+                        st.session_state.pop("solicitud_asignacion_v21", None)
+                        st.session_state["ultimo_resultado_asignacion"] = resultado
+                        clear_caches(include_session_queues=True)
+                        st.rerun()
+                    except Exception as error:
+                        st.error(
+                            "La asignación NO pudo confirmarse en Google Sheets. "
+                            "No vuelvas a crear otra solicitud: puedes pulsar el mismo botón "
+                            "para reintentar de forma segura. "
+                            f"Detalle: {error}"
+                        )
+
     legacy_count = int(counts.get("medido_pendiente_validacion", 0))
     if legacy_count:
         with st.expander(f"Migrar {legacy_count} publicaciones antiguas pendientes de supervisor"):
@@ -1344,6 +1525,10 @@ if modo == "Administrador":
                     actualizados = int(result_precio.get("updated", 0))
                     st.success(
                         f"Se enviaron {actualizados} cambios de precio a segundo plano. "
+                        f"Trabajo: {str(result_precio.get('job_id', ''))[:8]}"
+                    )
+                    st.session_state["ultimo_aviso_operacion"] = (
+                        f"{actualizados} cambios de precio enviados a la cola, aún no confirmados. "
                         f"Trabajo: {str(result_precio.get('job_id', ''))[:8]}"
                     )
                     st.rerun()
@@ -1610,6 +1795,9 @@ elif modo == "Medición":
                 "El SKU se marcó localmente como sin stock y se sincronizará en segundo plano. "
                 f"Trabajo: {str(result.get('job_id', ''))[:8]}"
             )
+            st.session_state["ultimo_aviso_operacion"] = (
+                f"SKU sin stock enviado a la cola, todavía no confirmado. Trabajo: {str(result.get('job_id', ''))[:8]}"
+            )
             st.rerun()
         except Exception as e:
             st.error(f"No se pudo marcar sin stock: {e}")
@@ -1675,6 +1863,10 @@ elif modo == "Medición":
                 "Medición enviada a sincronización; todavía NO confirmada en Google. "
                 "Revisa el estado real arriba. "
                 f"Trabajo: {str(result.get('job_id', ''))[:8]}"
+            )
+            st.session_state["ultimo_aviso_operacion"] = (
+                f"Medición enviada a la cola, no confirmada aún. Trabajo: {str(result.get('job_id', ''))[:8]}. "
+                "Revisa el estado real de sincronización."
             )
             st.rerun()
         except Exception as e:
@@ -1844,6 +2036,10 @@ elif modo == "Administrativa":
                     f"Se enviaron {len(validos)} casos a segundo plano. "
                     f"Trabajo: {str(result_bulk.get('job_id', ''))[:8]}"
                 )
+                st.session_state["ultimo_aviso_operacion"] = (
+                    f"{len(validos)} casos enviados a la cola, aún no confirmados. "
+                    f"Trabajo: {str(result_bulk.get('job_id', ''))[:8]}"
+                )
                 st.rerun()
             except Exception as e:
                 st.error(f"No se pudo encolar el cambio masivo: {e}")
@@ -1935,6 +2131,10 @@ elif modo == "Administrativa":
             )
             st.success(
                 f"Cambio a {nuevo_estado} enviado a segundo plano. "
+                f"Trabajo: {str(result_status.get('job_id', ''))[:8]}"
+            )
+            st.session_state["ultimo_aviso_operacion"] = (
+                f"Cambio a {nuevo_estado} enviado a la cola, aún no confirmado. "
                 f"Trabajo: {str(result_status.get('job_id', ''))[:8]}"
             )
             st.rerun()
